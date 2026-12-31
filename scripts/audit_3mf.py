@@ -442,7 +442,12 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit non-zero if any warnings are present in addition to errors.",
+        help="Exit 1 if any warnings are present in addition to errors.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output JSON (default; accepted for CLI consistency).",
     )
     args = parser.parse_args(argv)
 
@@ -454,11 +459,15 @@ def main(argv: List[str] | None = None) -> int:
         cold_bed=args.cold_bed,
         max_gcode_mb=args.max_gcode_mb,
     )
+    if report["errors"]:
+        report["hint"] = "Fix errors and re-slice with flattened presets (see references/bambu-gotchas.md)."
+    elif report["warnings"]:
+        report["hint"] = "Review warnings against references/bambu-gotchas.md before uploading."
     print(json.dumps(report, indent=2))
     if report["errors"]:
-        return 2
+        return 1
     if args.strict and report["warnings"]:
-        return 2
+        return 1
     return 0
 
 
@@ -466,5 +475,14 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(2)
+        print(
+            json.dumps(
+                {
+                    "passed": False,
+                    "error": str(exc),
+                    "hint": "audit_3mf.py audits sliced .gcode.3mf files; for unsliced Project .3mf files use scripts/farm_3mf.py.",
+                },
+                indent=2,
+            )
+        )
+        sys.exit(1)

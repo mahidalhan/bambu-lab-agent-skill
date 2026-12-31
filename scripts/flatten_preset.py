@@ -175,6 +175,11 @@ def main(argv: List[str] | None = None) -> int:
         default="",
         help="Case-insensitive substring filter used with --list.",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output (for --list as well as flatten summaries).",
+    )
     args = parser.parse_args(argv)
 
     profiles_dir = find_profiles_dir(args.profiles_dir)
@@ -182,10 +187,21 @@ def main(argv: List[str] | None = None) -> int:
 
     if args.list:
         needle = args.filter.lower()
-        for n in sorted(index):
-            if not args.all and str(index[n].get("instantiation", "true")).lower() == "false":
-                continue
-            if needle in n.lower():
+        matches = [
+            n
+            for n in sorted(index)
+            if (args.all or str(index[n].get("instantiation", "true")).lower() != "false")
+            and needle in n.lower()
+        ]
+        if args.json:
+            print(
+                json.dumps(
+                    {"kind": args.kind, "profiles_dir": str(profiles_dir), "count": len(matches), "presets": matches},
+                    indent=2,
+                )
+            )
+        else:
+            for n in matches:
                 print(n)
         return 0
 
@@ -234,5 +250,14 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(2)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "hint": "Run `python3 scripts/flatten_preset.py <machine|process|filament> --list --json` or set BAMBU_PROFILES_DIR / --profiles-dir.",
+                },
+                indent=2,
+            )
+        )
+        sys.exit(1)

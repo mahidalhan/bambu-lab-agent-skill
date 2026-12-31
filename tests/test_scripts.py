@@ -201,8 +201,8 @@ class ScriptTests(unittest.TestCase):
             src = tmp_dir / "open.stl"
             write_binary_stl(src, tris)
 
-            res = self.run_script("prep_stl.py", str(src), "--check", "--strict")
-            self.assertEqual(res.returncode, 2)
+            res = self.run_script("prep_stl.py", str(src), "--check", "--strict", "--json")
+            self.assertEqual(res.returncode, 1)
             data = json.loads(res.stdout)
             self.assertFalse(data["watertight_input"])
             self.assertGreater(data["open_edges"], 0)
@@ -271,11 +271,12 @@ class ScriptTests(unittest.TestCase):
                 "flatten_preset.py",
                 "machine",
                 "--list",
+                "--json",
                 "--profiles-dir",
                 str(Path(tmp) / "BBL"),
             )
             self.assertEqual(listed.returncode, 0)
-            self.assertEqual(listed.stdout.strip().splitlines(), ["Bambu Lab A1 0.4 nozzle"])
+            self.assertEqual(json.loads(listed.stdout)["presets"], ["Bambu Lab A1 0.4 nozzle"])
 
     def test_audit_3mf_clean_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,7 +307,7 @@ class ScriptTests(unittest.TestCase):
                 },
             )
             res = self.run_script("audit_3mf.py", str(plate), "--printer", "A1", "--no-supports")
-            self.assertEqual(res.returncode, 2)
+            self.assertEqual(res.returncode, 1)
             report = json.loads(res.stdout)
             self.assertFalse(report["passed"])
             errors = " | ".join(report["errors"])
@@ -348,12 +349,13 @@ class ScriptTests(unittest.TestCase):
             (run_dir / "A1.jpg").write_bytes(b"\xff\xd8\xff\xd9")
             (run_dir / "visual.md").write_text("Clean finish, zero edge lift.\n", encoding="utf-8")
 
+            # Supports --watch-dir alias AND case-insensitive --printer a1
             snap = self.run_script(
                 "previous_print.py",
-                "--watch",
+                "--watch-dir",
                 str(watch),
                 "--printer",
-                "A1",
+                "a1",
                 "--job",
                 "prev_plate",
                 "--plate",
@@ -364,22 +366,25 @@ class ScriptTests(unittest.TestCase):
             review_file = tmp_dir / "review.json"
             review_file.write_text(json.dumps(review), encoding="utf-8")
 
-            # Unfilled review must HOLD (exit 2)
+            # Unfilled review must HOLD (exit 2) and support --json
             hold = self.run_script(
                 "previous_print.py",
-                "--watch",
+                "--watch-dir",
                 str(watch),
                 "--printer",
-                "A1",
+                "a1",
                 "--job",
                 "prev_plate",
                 "--plate",
                 str(plate),
                 "--check",
                 str(review_file),
+                "--json",
             )
             self.assertEqual(hold.returncode, 2)
-            self.assertIn("HOLD", hold.stdout)
+            hold_doc = json.loads(hold.stdout)
+            self.assertFalse(hold_doc["ok"])
+            self.assertEqual(hold_doc["decision"], "hold")
 
             # Completed review must PASS (exit 0)
             review.update(
@@ -393,28 +398,31 @@ class ScriptTests(unittest.TestCase):
             review_file.write_text(json.dumps(review), encoding="utf-8")
             ok = self.run_script(
                 "previous_print.py",
-                "--watch",
+                "--watch-dir",
                 str(watch),
                 "--printer",
-                "A1",
+                "a1",
                 "--job",
                 "prev_plate",
                 "--plate",
                 str(plate),
                 "--check",
                 str(review_file),
+                "--json",
             )
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertIn("No print authority", ok.stdout)
+            ok_doc = json.loads(ok.stdout)
+            self.assertTrue(ok_doc["ok"])
+            self.assertIn("No print authority", ok_doc["message"])
 
             # Re-slicing the next plate must invalidate the saved review
             build_sample_3mf(plate, extra_settings={"brim_width": "12"})
             stale = self.run_script(
                 "previous_print.py",
-                "--watch",
+                "--watch-dir",
                 str(watch),
                 "--printer",
-                "A1",
+                "a1",
                 "--job",
                 "prev_plate",
                 "--plate",

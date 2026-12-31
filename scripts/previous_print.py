@@ -36,7 +36,29 @@ def digest(file_path: Path) -> str:
 
 
 def _printer_matches(actual_model: str, printer: str) -> bool:
-    return actual_model in (printer, f"Bambu Lab {printer}")
+    act = actual_model.strip().lower()
+    req = printer.strip().lower()
+    return act in (req, f"bambu lab {req}") or req == f"bambu lab {act}"
+
+
+def _lookup_printer_row(status_doc: dict, printer: str) -> tuple[str | None, dict | None]:
+    """Find printer entry in status.json case-insensitively (with single-entry model fallback)."""
+    if printer in status_doc and isinstance(status_doc[printer], dict):
+        return printer, status_doc[printer]
+    low = printer.strip().lower()
+    for key, val in status_doc.items():
+        if isinstance(val, dict) and key.strip().lower() == low:
+            return key, val
+    # Fallback for env-only watch_print.py runs keyed under "printer" when model matches
+    dict_items = [(k, v) for k, v in status_doc.items() if isinstance(v, dict)]
+    if len(dict_items) == 1:
+        k, v = dict_items[0]
+        model = str(v.get("model") or "").strip().lower()
+        if model and model in (low, f"bambu lab {low}"):
+            return k, v
+        if k.strip().lower() == "printer":
+            return k, v
+    return None, None
 
 
 def inspect(
@@ -66,8 +88,9 @@ def inspect(
     count = 0
 
     for status in sorted((watch / "runs").glob("*/status.json")):
-        row = json.loads(status.read_text(encoding="utf-8")).get(printer)
-        if not row:
+        status_doc = json.loads(status.read_text(encoding="utf-8"))
+        matched_key, row = _lookup_printer_row(status_doc, printer)
+        if not row or matched_key is None:
             continue
         folder = status.parent
         if (row.get("subtask_name") or row.get("expected")) != job:
@@ -79,13 +102,17 @@ def inspect(
         latest = (folder, row)
         evidence[str(status)] = digest(status)
         skipped.update(row.get("s_obj") or [])
-        for name in ("assessment.json", "visual.md", "incident.md", f"{printer}.jpg"):
+        jpg_candidates = [folder / f"{matched_key}.jpg", folder / f"{printer}.jpg"]
+        jpg_file = next((p for p in jpg_candidates if p.is_file()), None)
+        for name in ("assessment.json", "visual.md", "incident.md"):
             item = folder / name
             if item.is_file():
                 evidence[str(item)] = digest(item)
                 if name == "incident.md":
                     incidents.append(str(item))
-        if not row.get("camera_ok") or not (folder / f"{printer}.jpg").is_file():
+        if jpg_file is not None:
+            evidence[str(jpg_file)] = digest(jpg_file)
+        if not row.get("camera_ok") or jpg_file is None:
             gaps.append(folder.name)
 
     if latest is None:
@@ -152,12 +179,20 @@ def check(snapshot: dict, review: dict) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline prior-print evidence gate for Bambu Lab printers.")
-    parser.add_argument("--watch", type=Path, required=True, help="Watcher directory containing runs/*/status.json.")
-    parser.add_argument("--printer", required=True, help="Printer key/model (e.g. A1, P1S, X1C, H2D).")
+    parser.add_argument(
+        "--watch",
+        "--watch-dir",
+        dest="watch",
+        type=Path,
+        required=True,
+        help="Watcher directory containing runs/*/status.json.",
+    )
+    parser.add_argument("--printer", required=True, help="Printer key/model (case-insensitive, e.g. A1, p1s, X1C, H2D).")
     parser.add_argument("--job", required=True, help="Exact subtask_name of the previous job.")
     parser.add_argument("--plate", type=Path, required=True, help="Path to the next .gcode.3mf plate.")
     parser.add_argument("--extra", type=Path, action="append", default=[], help="Supplemental report or telemetry file.")
     parser.add_argument("--check", type=Path, help="Verify a completed review JSON against current evidence and slice.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (for --check as well as snapshot output).")
     args = parser.parse_args(argv)
 
     snapshot = inspect(
@@ -169,8 +204,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.check:
         reasons = check(snapshot, json.loads(args.check.read_text(encoding="utf-8")))
-        print("HOLD — " + " / ".join(reasons) if reasons else "Review recorded. No print authority.")
-        return 2 if reasons else 0
+        ok = not reasons
+        msg = "HOLD — " + " / ".join(reasons) if reasons else "Review recorded. No print authority."
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": ok,
+                        "decision": "reviewed" if ok else "hold",
+                        "reasons": reasons,
+                        "message": msg,
+                        "hint": (
+                            None
+                            if ok
+                            else "Inspect prior watcher evidence, update the 5 review fields + decision='reviewed', and re-run --check."
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(msg)
+        return 0 if ok else 2
 
     template = dict(
         snapshot=snapshot,
@@ -188,5 +243,19 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile, ET.ParseError) as exc:
-        sys.exit("HOLD — " + str(exc))
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, ET.ParseError, json.JSONDecodeError) as exc:
+        if "--json" in sys.argv:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "decision": "error",
+                        "error": str(exc),
+                        "hint": "Check --watch-dir, --printer, --job, and --plate paths (see skills/spaghetti/SKILL.md).",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print("HOLD — " + str(exc), file=sys.stderr)
+        sys.exit(1)

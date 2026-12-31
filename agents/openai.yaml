@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bambu Lab Agent Skill"
+  short_description: "End-to-end Bambu Lab LAN control, headless slicing, offline G-code audits, spaghetti prevention, and print-farm .3mf handoff"
+  default_prompt: "Use $bambu-lab-agent-skill to verify printer readiness with doctor, prep STLs, slice or package vendor-safe Project .3mf files, audit G-code offline, and enforce pre-print spaghetti gates."

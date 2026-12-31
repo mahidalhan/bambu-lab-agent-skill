@@ -27,7 +27,9 @@ import ftplib
 import hashlib
 import json
 import os
+import platform
 import re
+import shutil
 import socket
 import ssl
 import struct
@@ -46,6 +48,82 @@ DEFAULT_CHUNK_SIZE = 8192
 MAX_MQTT_BODY = 2_000_000
 MIN_JPEG_BYTES = 1000
 MAX_JPEG_BYTES = 5_000_000
+
+
+DEFAULT_STUDIO_CANDIDATES = (
+    Path("/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"),
+    Path("/usr/bin/bambu-studio"),
+    Path("/usr/local/bin/bambu-studio"),
+    Path("/opt/bambu-studio/bambu-studio"),
+    Path("C:/Program Files/Bambu Studio/bambu-studio.exe"),
+)
+
+DEFAULT_PROFILES_CANDIDATES = (
+    Path("/Applications/BambuStudio.app/Contents/Resources/profiles/BBL"),
+    Path("/usr/share/BambuStudio/resources/profiles/BBL"),
+    Path("/opt/bambu-studio/resources/profiles/BBL"),
+    Path("C:/Program Files/Bambu Studio/resources/profiles/BBL"),
+)
+
+
+def discover_bambu_studio_cli(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    env_map = os.environ if env is None else env
+    explicit = env_map.get("BAMBU_STUDIO_CLI")
+    if explicit and Path(explicit).expanduser().is_file():
+        return str(Path(explicit).expanduser())
+    for candidate in DEFAULT_STUDIO_CANDIDATES:
+        if candidate.is_file():
+            return str(candidate)
+    for binary in ("BambuStudio", "bambu-studio"):
+        found = shutil.which(binary)
+        if found:
+            return found
+    return None
+
+
+def discover_bambu_profiles_dir(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    env_map = os.environ if env is None else env
+    explicit = env_map.get("BAMBU_PROFILES_DIR")
+    if explicit and Path(explicit).expanduser().is_dir():
+        return str(Path(explicit).expanduser())
+    for candidate in DEFAULT_PROFILES_CANDIDATES:
+        if candidate.is_dir():
+            return str(candidate)
+    return None
+
+
+def _resolve_dry_run_url_scheme(
+    *,
+    config_path: Optional[Path] = None,
+    printer_name: Optional[str] = None,
+    explicit_scheme: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> str:
+    """Best-effort url_scheme lookup for dry-run print previews without requiring valid credentials."""
+    if explicit_scheme:
+        return explicit_scheme
+    env_map = os.environ if env is None else env
+    if env_map.get("BAMBU_URL_SCHEME"):
+        return env_map["BAMBU_URL_SCHEME"].strip()
+    candidate = config_path if config_path is not None else (Path("printers.json") if Path("printers.json").is_file() else None)
+    if candidate is not None and candidate.is_file():
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(raw.get("printers"), dict):
+                printers_map = raw["printers"]
+                key = printer_name or raw.get("default")
+                resolved = key if key in printers_map else None
+                if resolved is None and isinstance(key, str):
+                    matches = [k for k in printers_map if k.lower() == key.lower()]
+                    if len(matches) == 1:
+                        resolved = matches[0]
+                if resolved and printers_map[resolved].get("url_scheme"):
+                    return str(printers_map[resolved]["url_scheme"]).strip()
+            elif isinstance(raw, dict) and raw.get("url_scheme"):
+                return str(raw["url_scheme"]).strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+    return "file:///sdcard/{name}"
 
 
 class BambuError(Exception):
@@ -345,9 +423,18 @@ class BambuMQTT:
                 code = body[1] if len(body) >= 2 else -1
                 raise BambuError(f"MQTT authentication rejected (CONNACK code={code})")
             self.sock.sendall(mqtt_build_subscribe(1, f"device/{cfg.serial}/report", qos=0))
-            kind, body = self.receive(time.monotonic() + timeout)
-            if kind != 0x90 or len(body) < 3 or body[2] == 0x80:
-                raise BambuError("MQTT subscription to device report topic was rejected")
+            sub_deadline = time.monotonic() + timeout
+            while True:
+                kind, body = self.receive(sub_deadline)
+                if kind == 0x90:
+                    if len(body) < 3 or body[2] == 0x80:
+                        raise BambuError("MQTT subscription to device report topic was rejected")
+                    break
+                # Busy printers may deliver a queued PUBLISH before SUBACK; acknowledge QoS 1 and keep waiting.
+                if (kind >> 4) == 3 and ((kind >> 1) & 0x03) == 1:
+                    _, packet_id, _ = mqtt_parse_publish(kind, body)
+                    if packet_id is not None:
+                        self.sock.sendall(mqtt_build_packet(0x40, struct.pack("!H", packet_id)))
         except BaseException:
             self.sock.close()
             raise
@@ -477,13 +564,24 @@ def read_tls6000_frame(stream: Any) -> bytes:
     return img
 
 
-def grab_camera_tls6000(cfg: PrinterConfig, *, timeout: float = 20.0, skip_cert_cn: bool = False) -> bytes:
+def grab_camera_tls6000(
+    cfg: PrinterConfig,
+    *,
+    timeout: float = 20.0,
+    skip_frames: int = 0,
+    skip_cert_cn: bool = False,
+) -> bytes:
+    if skip_frames < 0:
+        raise BambuError("--skip-frames must be >= 0")
     raw = socket.create_connection((cfg.ip, 6000), timeout=min(timeout, 10.0))
     with make_tls_context().wrap_socket(raw, server_hostname=cfg.ip) as sock:
         sock.settimeout(timeout)
         verify_tls_identity(sock, cfg.serial, skip_check=skip_cert_cn)
         sock.sendall(build_tls6000_auth(cfg.access_code))
-        return read_tls6000_frame(sock)
+        frame = b""
+        for _ in range(skip_frames + 1):
+            frame = read_tls6000_frame(sock)
+        return frame
 
 
 def grab_camera_rtsp(cfg: PrinterConfig, out_path: Path, *, timeout: float = 30.0) -> bytes:
@@ -618,6 +716,7 @@ def save_camera_snapshot(
     out_path: Path,
     *,
     use_rtsp: Optional[bool] = None,
+    skip_frames: int = 0,
     timeout: float = 20.0,
     skip_cert_cn: bool = False,
 ) -> Dict[str, Any]:
@@ -627,7 +726,7 @@ def save_camera_snapshot(
         data = grab_camera_rtsp(cfg, out_path, timeout=timeout)
         transport = "rtsps:322"
     else:
-        data = grab_camera_tls6000(cfg, timeout=timeout, skip_cert_cn=skip_cert_cn)
+        data = grab_camera_tls6000(cfg, timeout=timeout, skip_frames=skip_frames, skip_cert_cn=skip_cert_cn)
         transport = "tls:6000"
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp_path.write_bytes(data)
@@ -637,7 +736,181 @@ def save_camera_snapshot(
         "out": str(out_path),
         "bytes": len(data),
         "transport": transport,
+        "skip_frames": 0 if rtsp else skip_frames,
         "observed_utc": utc_now(),
+    }
+
+
+def run_doctor(
+    *,
+    config_path: Optional[Path] = None,
+    printer_name: Optional[str] = None,
+    ip: Optional[str] = None,
+    serial: Optional[str] = None,
+    offline: bool = False,
+    with_camera: bool = False,
+    timeout: float = 10.0,
+    skip_cert_cn: bool = False,
+    env: Optional[Dict[str, str]] = None,
+    status_fn=get_status,
+    camera_fn=grab_camera_tls6000,
+) -> Dict[str, Any]:
+    env_map = os.environ if env is None else env
+    studio_cli = discover_bambu_studio_cli(env_map)
+    profiles_dir = discover_bambu_profiles_dir(env_map)
+    ffmpeg_path = shutil.which("ffmpeg")
+    next_actions: List[str] = []
+
+    if not studio_cli:
+        next_actions.append("Install Bambu Studio or export BAMBU_STUDIO_CLI=/path/to/BambuStudio.")
+    if not profiles_dir:
+        next_actions.append("Set BAMBU_PROFILES_DIR to Bambu Studio's resources/profiles/BBL directory.")
+
+    # Inspect config cleanly without ever printing access_code
+    cfg_source = "none"
+    if ip or env_map.get("BAMBU_IP") or env_map.get("BAMBU_HOST"):
+        cfg_source = "env/flags"
+    elif config_path is not None:
+        cfg_source = str(config_path)
+    elif Path("printers.json").is_file():
+        cfg_source = "printers.json"
+
+    cfg_obj: Optional[PrinterConfig] = None
+    cfg_info: Dict[str, Any]
+    try:
+        cfg_obj = load_config(
+            config_path=config_path,
+            printer_name=printer_name,
+            ip=ip,
+            serial=serial,
+            env=env_map,
+        )
+        cfg_info = {
+            "ok": True,
+            "source": cfg_source,
+            "printer": cfg_obj.name,
+            "model": cfg_obj.model or None,
+            "ip_set": True,
+            "serial_set": True,
+            "access_code_set": True,
+            "camera": cfg_obj.camera,
+            "url_scheme": cfg_obj.url_scheme,
+            "error": None,
+        }
+    except (BambuError, OSError, json.JSONDecodeError) as exc:
+        cfg_info = {
+            "ok": False,
+            "source": cfg_source,
+            "printer": printer_name,
+            "ip_set": bool(ip or env_map.get("BAMBU_IP") or env_map.get("BAMBU_HOST")),
+            "serial_set": bool(serial or env_map.get("BAMBU_SERIAL")),
+            "access_code_set": bool(env_map.get("BAMBU_ACCESS_CODE")),
+            "error": str(exc),
+        }
+        next_actions.append(
+            "Configure BAMBU_IP / BAMBU_SERIAL / BAMBU_ACCESS_CODE or copy printers.example.json -> printers.json (see references/lan-setup.md)."
+        )
+
+    network: Optional[Dict[str, Any]] = None
+    ready_to_connect = False
+
+    if not offline and cfg_obj is not None:
+        network = {}
+        # 1. MQTT :8883 live probe
+        t0 = time.monotonic()
+        try:
+            st = status_fn(cfg_obj, timeout=timeout, skip_cert_cn=skip_cert_cn)
+            network["mqtt_8883"] = {
+                "ok": True,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "cert_cn_checked": not skip_cert_cn,
+                "gcode_state": st.get("gcode_state"),
+                "layer_num": st.get("layer_num"),
+                "total_layer_num": st.get("total_layer_num"),
+                "error": None,
+            }
+            ready_to_connect = True
+        except Exception as exc:
+            err = redact(str(exc), cfg_obj.access_code)
+            network["mqtt_8883"] = {
+                "ok": False,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "cert_cn_checked": not skip_cert_cn,
+                "error": err,
+            }
+            next_actions.append("Check LAN Only Mode + Developer Mode, IP, serial, and 8-char access code (see references/lan-setup.md).")
+
+        # 2. Camera transport probe
+        if cfg_obj.camera == "rtsp":
+            t1 = time.monotonic()
+            try:
+                with socket.create_connection((cfg_obj.ip, 322), timeout=min(timeout, 5.0)):
+                    pass
+                network["rtsp_322"] = {
+                    "ok": bool(ffmpeg_path),
+                    "tcp_reachable": True,
+                    "ffmpeg_available": bool(ffmpeg_path),
+                    "latency_ms": round((time.monotonic() - t1) * 1000.0, 1),
+                    "error": None if ffmpeg_path else "ffmpeg not found on PATH",
+                }
+                if not ffmpeg_path:
+                    next_actions.append("Install ffmpeg on PATH for X1C/H2D RTSP (:322) camera snapshots.")
+            except OSError as exc:
+                network["rtsp_322"] = {
+                    "ok": False,
+                    "tcp_reachable": False,
+                    "ffmpeg_available": bool(ffmpeg_path),
+                    "latency_ms": round((time.monotonic() - t1) * 1000.0, 1),
+                    "error": redact(str(exc), cfg_obj.access_code),
+                }
+        else:
+            t1 = time.monotonic()
+            try:
+                if with_camera:
+                    jpg = camera_fn(cfg_obj, timeout=timeout, skip_cert_cn=skip_cert_cn)
+                    network["camera_6000"] = {
+                        "ok": True,
+                        "latency_ms": round((time.monotonic() - t1) * 1000.0, 1),
+                        "cert_cn_checked": not skip_cert_cn,
+                        "frame_bytes": len(jpg),
+                        "error": None,
+                    }
+                else:
+                    raw_s = socket.create_connection((cfg_obj.ip, 6000), timeout=min(timeout, 5.0))
+                    with make_tls_context().wrap_socket(raw_s, server_hostname=cfg_obj.ip) as sock:
+                        sock.settimeout(min(timeout, 5.0))
+                        verify_tls_identity(sock, cfg_obj.serial, skip_check=skip_cert_cn)
+                    network["camera_6000"] = {
+                        "ok": True,
+                        "latency_ms": round((time.monotonic() - t1) * 1000.0, 1),
+                        "cert_cn_checked": not skip_cert_cn,
+                        "error": None,
+                    }
+            except Exception as exc:
+                network["camera_6000"] = {
+                    "ok": False,
+                    "latency_ms": round((time.monotonic() - t1) * 1000.0, 1),
+                    "cert_cn_checked": not skip_cert_cn,
+                    "error": redact(str(exc), cfg_obj.access_code),
+                }
+    elif offline:
+        ready_to_connect = bool(cfg_info["ok"])
+
+    ready_to_slice = bool(studio_cli and profiles_dir)
+    ok = ready_to_slice and (ready_to_connect if not offline else True)
+    return {
+        "ok": ok,
+        "mode": "offline" if offline else "online",
+        "observed_utc": utc_now(),
+        "python_version": platform.python_version(),
+        "bambu_studio_cli": studio_cli,
+        "bambu_profiles_dir": profiles_dir,
+        "ffmpeg_path": ffmpeg_path,
+        "config": cfg_info,
+        "network": network,
+        "ready_to_slice": ready_to_slice,
+        "ready_to_connect": ready_to_connect,
+        "next_actions": next_actions,
     }
 
 
@@ -866,18 +1139,33 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip TLS certificate subject-CN == serial verification (not recommended).",
     )
+    p.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency).")
 
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_doc = sub.add_parser("doctor", help="Single-call preflight check (Python, Bambu CLI, config, MQTT :8883, camera :6000).")
+    s_doc.add_argument("--offline", action="store_true", help="Skip live network checks (verify local slicer/config only).")
+    s_doc.add_argument("--with-camera", action="store_true", help="Grab one live JPEG frame in memory to test camera stream.")
+    s_doc.add_argument("--timeout", type=float, default=10.0, help="Per-probe network timeout in seconds (default: 10).")
+    s_doc.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     s_status = sub.add_parser("status", help="Read live MQTT :8883 printer telemetry JSON.")
     s_status.add_argument("--timeout", type=float, default=15.0, help="Seconds to wait for telemetry (default: 15).")
     s_status.add_argument("--raw", action="store_true", help="Output full raw MQTT print/info payload.")
+    s_status.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     s_cam = sub.add_parser("camera", help="Grab one live camera JPEG frame (TLS :6000 for A1/P1S; --rtsp for X1C/H2D).")
     s_cam.add_argument("--out", type=Path, required=True, help="Output JPEG path.")
     s_cam.add_argument("--rtsp", action="store_true", help="Use RTSPS :322 via ffmpeg (for X1C/H2D).")
     s_cam.add_argument("--tls6000", action="store_true", help="Force native TLS :6000 stream (for A1/P1S).")
+    s_cam.add_argument(
+        "--skip-frames",
+        type=int,
+        default=0,
+        help="Discard N initial TLS :6000 frames before saving (useful when waking chamber LED; default: 0).",
+    )
     s_cam.add_argument("--timeout", type=float, default=20.0, help="Capture timeout in seconds (default: 20).")
+    s_cam.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     s_up = sub.add_parser("upload", help="Rate-limited FTPS :990 upload with mandatory full SHA-256 readback.")
     s_up.add_argument("--file", type=Path, required=True, help="Local .gcode.3mf file to upload.")
@@ -890,6 +1178,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_up.add_argument("--overwrite", action="store_true", help="Replace existing remote file if present.")
     s_up.add_argument("--timeout", type=float, default=120.0, help="FTPS timeout in seconds (default: 120).")
+    s_up.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     s_print = sub.add_parser("print", help="Start a verified remote .gcode.3mf via MQTT project_file (requires --yes).")
     s_print.add_argument("--remote-file", required=True, help="Remote path/filename on SD card (e.g. /model.gcode.3mf).")
@@ -904,10 +1193,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_print.add_argument("--ams-mapping", default=None, help="Comma-separated AMS slot indices (e.g. 0 or 2).")
     s_print.add_argument("--timelapse", action="store_true", help="Enable timelapse (default: false).")
     s_print.add_argument("--yes", action="store_true", help="Required to actually send the start command.")
+    s_print.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     for action in ("pause", "resume", "stop"):
         s_act = sub.add_parser(action, help=f"Send MQTT {action} command (requires --yes).")
         s_act.add_argument("--yes", action="store_true", help=f"Required to actually send {action}.")
+        s_act.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     s_skip = sub.add_parser(
         "skip-objects",
@@ -919,6 +1210,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated identify_id integers from audit_3mf.py / slice_info.config (NEVER plate_1.json bbox_objects[].id).",
     )
     s_skip.add_argument("--yes", action="store_true", help="Required to actually send skip_objects.")
+    s_skip.add_argument("--json", action="store_true", help="Output JSON (default).")
 
     return p
 
@@ -927,14 +1219,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # For mutating commands without --yes, check and print dry-run payload BEFORE even requiring network/credentials.
+    if args.cmd == "doctor":
+        report = run_doctor(
+            config_path=args.config,
+            printer_name=args.printer,
+            ip=args.ip,
+            serial=args.serial,
+            offline=args.offline,
+            with_camera=args.with_camera,
+            timeout=args.timeout,
+            skip_cert_cn=args.insecure_skip_cert_cn,
+        )
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+
+    # For mutating commands without --yes, check and print dry-run payload BEFORE requiring live network/credentials.
     if args.cmd == "print":
         md5 = args.md5
         if args.local_file is not None:
             md5 = _extract_plate_md5(args.local_file, args.plate)
         ams_map = _parse_int_list(args.ams_mapping) if args.ams_mapping else None
-        scheme = args.url_scheme or "file:///sdcard/{name}"
         if not args.yes:
+            scheme = _resolve_dry_run_url_scheme(
+                config_path=args.config,
+                printer_name=args.printer,
+                explicit_scheme=args.url_scheme,
+            )
             payload = build_print_payload(
                 remote_file=args.remote_file,
                 plate=args.plate,
@@ -1019,6 +1329,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg,
             args.out,
             use_rtsp=use_rtsp,
+            skip_frames=args.skip_frames,
             timeout=args.timeout,
             skip_cert_cn=args.insecure_skip_cert_cn,
         )
@@ -1047,5 +1358,14 @@ if __name__ == "__main__":
         sys.exit(main())
     except (BambuError, OSError, ValueError, zipfile.BadZipFile, ftplib.Error, TimeoutError) as exc:
         secret = os.environ.get("BAMBU_ACCESS_CODE", "")
-        print(f"ERROR: {redact(str(exc), secret)}", file=sys.stderr)
-        sys.exit(2)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": redact(str(exc), secret),
+                    "hint": "Run `python3 scripts/bambu_lan.py doctor` to diagnose config/network issues (see references/lan-setup.md).",
+                },
+                indent=2,
+            )
+        )
+        sys.exit(1)

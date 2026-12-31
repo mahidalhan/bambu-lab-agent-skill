@@ -210,6 +210,133 @@ class BambuLanTests(unittest.TestCase):
         with self.assertRaises(bambu_lan.BambuError):
             bambu_lan.read_tls6000_frame(io.BytesIO(bad_img))
 
+        # Test skip_frames reads N+1 frames and returns the last one
+        frame_a = b"\xff\xd8" + (b"\x11" * 1500) + b"\xff\xd9"
+        frame_b = b"\xff\xd8" + (b"\x22" * 1500) + b"\xff\xd9"
+        frame_c = b"\xff\xd8" + (b"\x33" * 1500) + b"\xff\xd9"
+        multi = (
+            struct.pack("<IIII", len(frame_a), 0, 0, 0) + frame_a
+            + struct.pack("<IIII", len(frame_b), 0, 0, 0) + frame_b
+            + struct.pack("<IIII", len(frame_c), 0, 0, 0) + frame_c
+        )
+        stream = io.BytesIO(multi)
+        got_last = b""
+        for _ in range(2 + 1):
+            got_last = bambu_lan.read_tls6000_frame(stream)
+        self.assertEqual(got_last, frame_c)
+
+    def test_mqtt_subscribe_handles_intervening_publish_before_suback(self):
+        # Verify BambuMQTT.__init__ survives a queued PUBLISH arriving before SUBACK
+        from unittest import mock as _mock
+
+        cfg = bambu_lan.PrinterConfig(ip="printer.local", serial="SN1234567890123", access_code="abcd1234")
+        s_client, s_server = socket.socketpair()
+        try:
+            def broker():
+                buf = bytearray()
+                def read_pkt():
+                    while True:
+                        pkt = bambu_lan.mqtt_decode_packet(buf)
+                        if pkt is not None:
+                            return pkt
+                        chunk = s_server.recv(4096)
+                        if not chunk:
+                            return None
+                        buf.extend(chunk)
+                # 1. Read CONNECT -> reply CONNACK OK
+                k, _ = read_pkt()
+                assert k == 0x10
+                s_server.sendall(b"\x20\x02\x00\x00")
+                # 2. Read SUBSCRIBE -> send intervening QoS-1 PUBLISH BEFORE SUBACK!
+                k, _ = read_pkt()
+                assert k == 0x82
+                qos1_pub_body = bambu_lan.mqtt_encode_string(f"device/{cfg.serial}/report") + struct.pack("!H", 9) + b'{"print":{}}'
+                s_server.sendall(bambu_lan.mqtt_build_packet(0x32, qos1_pub_body))
+                # Expect PUBACK for packet_id 9
+                k, body = read_pkt()
+                assert k == 0x40 and body == struct.pack("!H", 9)
+                # Now send SUBACK
+                s_server.sendall(b"\x90\x03\x00\x01\x00")
+                # Wait for DISCONNECT
+                read_pkt()
+                s_server.close()
+
+            t = threading.Thread(target=broker, daemon=True)
+            t.start()
+            fake_ctx = _mock.MagicMock()
+            fake_ctx.wrap_socket.return_value = s_client
+            with _mock.patch.object(bambu_lan.socket, "create_connection", return_value=s_client), \
+                 _mock.patch.object(bambu_lan, "make_tls_context", return_value=fake_ctx):
+                client = bambu_lan.BambuMQTT(cfg, timeout=3.0, skip_cert_cn=True)
+                client.close()
+            t.join(timeout=3)
+            self.assertFalse(t.is_alive())
+        finally:
+            try:
+                s_client.close()
+            except OSError:
+                pass
+            try:
+                s_server.close()
+            except OSError:
+                pass
+
+    def test_print_dry_run_uses_configured_x1c_h2d_url_scheme(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "printers.json"
+            pfile.write_text(
+                json.dumps(
+                    {
+                        "default": "a1",
+                        "printers": {
+                            "a1": {"ip": "<printer-ip>", "serial": "<serial>", "access_code": "<access-code>", "url_scheme": "file:///sdcard/{name}"},
+                            "h2d": {"ip": "<printer-ip>", "serial": "<serial>", "access_code": "<access-code>", "url_scheme": "ftp://{name}"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = self.run_cli(
+                "bambu_lan.py", "--config", str(pfile), "--printer", "H2D", "print", "--remote-file", "/box.gcode.3mf"
+            )
+            self.assertEqual(res.returncode, 2)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["dry_run"])
+            self.assertEqual(data["payload"]["print"]["url"], "ftp://box.gcode.3mf")
+
+    def test_doctor_offline_and_online_mocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cli = Path(tmp) / "BambuStudio"
+            fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_prof = Path(tmp) / "BBL"
+            fake_prof.mkdir()
+            env = {
+                "BAMBU_STUDIO_CLI": str(fake_cli),
+                "BAMBU_PROFILES_DIR": str(fake_prof),
+                "BAMBU_IP": "printer.local",
+                "BAMBU_SERIAL": "SN0000000000001",
+                "BAMBU_ACCESS_CODE": "secret99",
+            }
+            # Offline doctor passes and NEVER leaks access_code
+            off = bambu_lan.run_doctor(offline=True, env=env)
+            self.assertTrue(off["ok"])
+            self.assertTrue(off["ready_to_slice"])
+            self.assertTrue(off["ready_to_connect"])
+            self.assertNotIn("secret99", json.dumps(off))
+
+            # Online doctor with mocked status + camera
+            on = bambu_lan.run_doctor(
+                offline=False,
+                with_camera=True,
+                env=env,
+                status_fn=lambda _c, **_kw: {"gcode_state": "IDLE", "layer_num": 0, "total_layer_num": 0},
+                camera_fn=lambda _c, **_kw: b"\xff\xd8" + b"\x00" * 2000 + b"\xff\xd9",
+            )
+            self.assertTrue(on["ok"])
+            self.assertTrue(on["network"]["mqtt_8883"]["ok"])
+            self.assertEqual(on["network"]["camera_6000"]["frame_bytes"], 2004)
+            self.assertNotIn("secret99", json.dumps(on))
+
     def test_ftps_upload_sha256_pass_and_corrupt_quarantine(self):
         cfg = bambu_lan.PrinterConfig(ip="printer.local", serial="SERIAL123456789", access_code="abcd1234")
         with tempfile.TemporaryDirectory() as tmp:
@@ -440,8 +567,13 @@ class BambuLanTests(unittest.TestCase):
                 watch_print.capture_once = stub_capture
                 clean_env = {k: v for k, v in _os.environ.items() if not k.startswith("BAMBU_")}
                 with _mock.patch.dict(_os.environ, clean_env, clear=True):
-                    rc = watch_print.main(["--watch-dir", str(Path(tmp) / "w2"), "--printer", "P1S", "--once"])
+                    buf_out = io.StringIO()
+                    with _mock.patch("sys.stdout", buf_out):
+                        rc = watch_print.main(["--watch-dir", str(Path(tmp) / "w2"), "--printer", "P1S", "--once", "--json"])
                 self.assertEqual(rc, 0)
+                jout = json.loads(buf_out.getvalue())
+                self.assertTrue(jout["ok"])
+                self.assertEqual(jout["printer"], "P1S")
             finally:
                 watch_print.capture_once = orig_capture
                 _os.chdir(old_cwd)

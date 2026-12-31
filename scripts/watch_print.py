@@ -240,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional shell command run on finish/error/pause/stall/lost-contact (receives BAMBU_ALERT_* env vars).",
     )
     p.add_argument("--once", action="store_true", help="Capture one telemetry/camera sample and exit.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output to stdout (useful with --once).")
     p.add_argument("--insecure-skip-cert-cn", action="store_true", help="Skip TLS certificate CN verification.")
     return p
 
@@ -269,8 +270,9 @@ def _run_watch(args: argparse.Namespace, log_file: Path) -> int:
     printer_key = args.printer or cfg.model or cfg.name
     use_rtsp = True if args.rtsp else None
 
-    def log(line: str) -> None:
-        print(line, flush=True)
+    def log(line: str, *, quiet_stdout: bool = False) -> None:
+        if not quiet_stdout:
+            print(line, flush=True)
         with log_file.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
 
@@ -279,7 +281,7 @@ def _run_watch(args: argparse.Namespace, log_file: Path) -> int:
 
     while True:
         try:
-            _, st = capture_once(
+            run_dir, st = capture_once(
                 cfg,
                 args.watch_dir,
                 printer_key,
@@ -287,11 +289,26 @@ def _run_watch(args: argparse.Namespace, log_file: Path) -> int:
                 use_rtsp=use_rtsp,
                 skip_cert_cn=args.insecure_skip_cert_cn,
             )
-            log(format_log_line(printer_key, st))
+            log(format_log_line(printer_key, st), quiet_stdout=bool(args.json))
             events, should_stop = tracker.evaluate_sample(st)
             for ev, msg in events:
-                log(f"ALERT [{ev}] {msg}")
+                log(f"ALERT [{ev}] {msg}", quiet_stdout=bool(args.json))
                 run_alert_hook(args.on_alert, ev, msg, st)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "printer": printer_key,
+                            "run_dir": str(run_dir),
+                            "status": st,
+                            "events": [{"event": ev, "message": msg} for ev, msg in events],
+                            "stopped": bool(args.once or should_stop),
+                        },
+                        indent=2,
+                    ),
+                    flush=True,
+                )
             if args.once or should_stop:
                 return 0
 
@@ -302,18 +319,30 @@ def _run_watch(args: argparse.Namespace, log_file: Path) -> int:
             interval = args.close_interval if (layer_num in close_set or state == "PREPARE") else args.normal_interval
         except Exception as exc:
             err_text = bambu_lan.redact(str(exc), cfg.access_code)
-            log(f"{bambu_lan.utc_now()} {printer_key} watch_error={type(exc).__name__}: {err_text}")
+            log(f"{bambu_lan.utc_now()} {printer_key} watch_error={type(exc).__name__}: {err_text}", quiet_stdout=bool(args.json))
             miss_ev = tracker.record_miss(err_text)
             if miss_ev:
-                log(f"ALERT [{miss_ev[0]}] {miss_ev[1]}")
+                log(f"ALERT [{miss_ev[0]}] {miss_ev[1]}", quiet_stdout=bool(args.json))
                 run_alert_hook(args.on_alert, miss_ev[0], miss_ev[1])
             if args.once:
-                return 2
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "printer": printer_key,
+                                "error": err_text,
+                                "hint": "Run `python3 scripts/bambu_lan.py doctor` to check printer connectivity.",
+                            },
+                            indent=2,
+                        )
+                    )
+                return 1
             interval = min(args.close_interval, 25)
 
         if time.monotonic() >= deadline:
             msg = f"Monitor window ({args.max_hours}h) ended."
-            log(f"ALERT [window_ended] {msg}")
+            log(f"ALERT [window_ended] {msg}", quiet_stdout=bool(args.json))
             run_alert_hook(args.on_alert, "window_ended", msg)
             return 0
         time.sleep(max(1, interval))
@@ -324,5 +353,18 @@ if __name__ == "__main__":
         sys.exit(main())
     except (bambu_lan.BambuError, OSError, ValueError) as exc:
         secret = os.environ.get("BAMBU_ACCESS_CODE", "")
-        print(f"ERROR: {bambu_lan.redact(str(exc), secret)}", file=sys.stderr)
-        sys.exit(2)
+        err_msg = bambu_lan.redact(str(exc), secret)
+        if "--json" in sys.argv:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": err_msg,
+                        "hint": "Run `python3 scripts/bambu_lan.py doctor` to verify printer configuration.",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"ERROR: {err_msg}", file=sys.stderr)
+        sys.exit(1)

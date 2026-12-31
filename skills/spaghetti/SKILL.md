@@ -8,6 +8,8 @@ license: MIT
 
 Target zero spaghetti incidents. For each incident provide the earliest supported failure mechanism, a practical preventive fix, and a test that could disprove the diagnosis. Keep the physical cause open when evidence runs out.
 
+*(Note: Relative links below point to the repository's top-level `scripts/` and `references/` directories. Install the root `bambu-lab-agent-skill` package — or keep `scripts/` and `references/` alongside this skill — when invoking the offline CLI checks.)*
+
 ## Before Every New Print
 
 Review the immediately preceding job **on that printer**, even when it finished normally, and the most recent comparable setup when different. Repeat per plate, including back-to-back runs. Do this before choosing the next settings and refresh against the final slice immediately before dispatch. A resume of the same job stays under the existing incident procedure.

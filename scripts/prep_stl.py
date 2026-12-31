@@ -219,7 +219,12 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit with code 2 if mesh is not watertight or has inverted normals.",
+        help="Exit with code 1 if mesh is not watertight or has inverted normals.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output JSON (default; accepted for CLI consistency).",
     )
     args = parser.parse_args(argv)
 
@@ -277,7 +282,7 @@ def main(argv: List[str] | None = None) -> int:
 
     print(json.dumps(report, indent=2))
     if args.strict and (not watertight or report.get("inverted_normals")):
-        return 2
+        return 1
     return 0
 
 
@@ -285,5 +290,14 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(2)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "hint": "Verify the input is a valid binary or ASCII STL exported in millimeters.",
+                },
+                indent=2,
+            )
+        )
+        sys.exit(1)
