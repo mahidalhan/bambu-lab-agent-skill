@@ -4,9 +4,15 @@ __pycache__/
 .DS_Store
 .venv/
 venv/
+.env
+.env.*
+printers.json
+*.local.json
+watch/
 *.gcode.3mf
 *.3mf
 *.gcode
 *.stl
+*.log
 out/
 tmp/

@@ -1,0 +1,37 @@
+{
+  "default": "a1",
+  "printers": {
+    "a1": {
+      "model": "A1",
+      "ip": "<printer-ip>",
+      "serial": "<serial>",
+      "access_code": "<access-code>",
+      "camera": "tls6000",
+      "url_scheme": "file:///sdcard/{name}"
+    },
+    "p1s": {
+      "model": "P1S",
+      "ip": "<printer-ip>",
+      "serial": "<serial>",
+      "access_code": "<access-code>",
+      "camera": "tls6000",
+      "url_scheme": "file:///sdcard/{name}"
+    },
+    "x1c": {
+      "model": "X1C",
+      "ip": "<printer-ip>",
+      "serial": "<serial>",
+      "access_code": "<access-code>",
+      "camera": "rtsp",
+      "url_scheme": "ftp://{name}"
+    },
+    "h2d": {
+      "model": "H2D",
+      "ip": "<printer-ip>",
+      "serial": "<serial>",
+      "access_code": "<access-code>",
+      "camera": "rtsp",
+      "url_scheme": "ftp://{name}"
+    }
+  }
+}
