@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bambu Spaghetti Prevention"
+  short_description: "Pre-print safety gates, headless Bambu G-code audits, and camera forensics to prevent FDM spaghetti"
+  default_prompt: "Use $spaghetti before every plate to review the last print, audit the sliced .gcode.3mf offline, verify physical readiness, and investigate any detachment or spaghetti incident."

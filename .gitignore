@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+.venv/
+venv/
+*.gcode.3mf
+*.3mf
+*.gcode
+*.stl
+out/
+tmp/
