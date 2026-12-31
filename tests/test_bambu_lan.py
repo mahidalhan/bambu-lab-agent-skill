@@ -309,9 +309,23 @@ class BambuLanTests(unittest.TestCase):
             )
             c_default = bambu_lan.load_config(config_path=pfile, env={})
             self.assertEqual(c_default.model, "A1")
-            c_h2d = bambu_lan.load_config(config_path=pfile, printer_name="h2d", env={})
+            c_upper = bambu_lan.load_config(config_path=pfile, printer_name="A1", env={})
+            self.assertEqual(c_upper.model, "A1")
+            self.assertEqual(c_upper.ip, "a1.local")
+            c_h2d = bambu_lan.load_config(config_path=pfile, printer_name="H2D", env={})
             self.assertEqual(c_h2d.camera, "rtsp")
             self.assertEqual(c_h2d.url_scheme, "ftp://{name}")
+
+            # Auto-discovered ./printers.json in cwd respects printer_name (e.g. watch_print --printer p1s)
+            old_cwd = Path.cwd()
+            try:
+                import os as _os
+                _os.chdir(tmp)
+                c_auto = bambu_lan.load_config(printer_name="H2D", env={})
+                self.assertEqual(c_auto.ip, "h2d.local")
+                self.assertEqual(c_auto.name, "h2d")
+            finally:
+                _os.chdir(old_cwd)
 
     def test_watch_print_layer_ranges_tracker_capture_and_alert_hook(self):
         self.assertEqual(
@@ -374,7 +388,7 @@ class BambuLanTests(unittest.TestCase):
             self.assertEqual(saved["A1"]["subtask_name"], "job_a")
             self.assertTrue(saved["A1"]["camera_ok"])
 
-            # Alert hook receives BAMBU_ALERT_* env vars
+            # Alert hook receives BAMBU_ALERT_* env vars AND safely shell-quotes {event}/{message}
             marker = Path(tmp) / "alert.txt"
             watch_print.run_alert_hook(
                 f'printf "%s|%s" "$BAMBU_ALERT_EVENT" "$BAMBU_ALERT_STATE" > "{marker}"',
@@ -383,6 +397,55 @@ class BambuLanTests(unittest.TestCase):
                 st,
             )
             self.assertEqual(marker.read_text(encoding="utf-8"), "finish|FINISH")
+
+            pwn_file = Path(tmp) / "should_not_exist"
+            quoted_out = Path(tmp) / "quoted.txt"
+            tricky_msg = f"job '$(touch {pwn_file})'; echo bad"
+            watch_print.run_alert_hook(
+                f'printf "%s|%s" {{event}} {{message}} > "{quoted_out}"',
+                "job_changed",
+                tricky_msg,
+                st,
+            )
+            self.assertFalse(pwn_file.exists())
+            self.assertEqual(quoted_out.read_text(encoding="utf-8"), f"job_changed|{tricky_msg}")
+
+            # watch_print.main respects --printer against auto-discovered ./printers.json
+            (Path(tmp) / "printers.json").write_text(
+                json.dumps(
+                    {
+                        "default": "a1",
+                        "printers": {
+                            "a1": {"model": "A1", "ip": "a1.local", "serial": "SN_A1_000000001", "access_code": "11112222"},
+                            "p1s": {"model": "P1S", "ip": "p1s.local", "serial": "SN_P1S_00000002", "access_code": "33334444"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seen = {}
+            orig_capture = watch_print.capture_once
+
+            def stub_capture(c, wd, pk, **_kw):
+                seen["ip"] = c.ip
+                seen["name"] = c.name
+                seen["key"] = pk
+                return wd, {"observed_utc": "2026-12-31T08:00:00Z", "gcode_state": "IDLE", "camera_ok": True}
+
+            old_cwd = Path.cwd()
+            try:
+                import os as _os
+                from unittest import mock as _mock
+                _os.chdir(tmp)
+                watch_print.capture_once = stub_capture
+                clean_env = {k: v for k, v in _os.environ.items() if not k.startswith("BAMBU_")}
+                with _mock.patch.dict(_os.environ, clean_env, clear=True):
+                    rc = watch_print.main(["--watch-dir", str(Path(tmp) / "w2"), "--printer", "P1S", "--once"])
+                self.assertEqual(rc, 0)
+            finally:
+                watch_print.capture_once = orig_capture
+                _os.chdir(old_cwd)
+            self.assertEqual(seen, {"ip": "p1s.local", "name": "p1s", "key": "P1S"})
 
 
 if __name__ == "__main__":

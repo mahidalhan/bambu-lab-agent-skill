@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -155,7 +156,7 @@ def run_alert_hook(cmd_template: Optional[str], event: str, message: str, sample
     env["BAMBU_ALERT_MESSAGE"] = message
     env["BAMBU_ALERT_STATE"] = str((sample or {}).get("gcode_state") or "")
     env["BAMBU_ALERT_LAYER"] = str((sample or {}).get("layer_num") or "")
-    cmd = cmd_template.replace("{event}", event).replace("{message}", message)
+    cmd = cmd_template.replace("{event}", shlex.quote(event)).replace("{message}", shlex.quote(message))
     try:
         subprocess.run(cmd, shell=True, env=env, timeout=45, check=False)
     except Exception:
@@ -215,7 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Detached read-only print watcher for Bambu Lab printers.")
     p.add_argument("--watch-dir", type=Path, required=True, help="Directory to store runs/<timestamp>/ and watch.log.")
     p.add_argument("--config", type=Path, default=None, help="Path to local gitignored printers.json.")
-    p.add_argument("--printer", default="A1", help="Printer key for config lookup and status.json/JPEG naming (e.g. A1, P1S).")
+    p.add_argument(
+        "--printer",
+        default=None,
+        help="Printer key for config lookup (case-insensitive) and status.json/JPEG naming (e.g. A1, P1S).",
+    )
     p.add_argument("--ip", default=None, help="Override printer IP/host.")
     p.add_argument("--serial", default=None, help="Override printer serial.")
     p.add_argument("--job", default=None, help="Expected subtask_name; alerts and exits if job changes.")
@@ -244,21 +249,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.watch_dir.mkdir(parents=True, exist_ok=True)
     log_file = args.watch_dir / "watch.log"
 
-    lock_fh = (args.watch_dir / "watch.lock").open("w", encoding="utf-8")
-    if fcntl is not None:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"ERROR: Another watcher already holds {args.watch_dir / 'watch.lock'}", file=sys.stderr)
-            return 2
+    with (args.watch_dir / "watch.lock").open("w", encoding="utf-8") as lock_fh:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"ERROR: Another watcher already holds {args.watch_dir / 'watch.lock'}", file=sys.stderr)
+                return 2
+        return _run_watch(args, log_file)
 
+
+def _run_watch(args: argparse.Namespace, log_file: Path) -> int:
     cfg = bambu_lan.load_config(
         config_path=args.config,
-        printer_name=args.printer if args.config is not None else None,
+        printer_name=args.printer,
         ip=args.ip,
         serial=args.serial,
     )
-    printer_key = args.printer
+    printer_key = args.printer or cfg.model or cfg.name
     use_rtsp = True if args.rtsp else None
 
     def log(line: str) -> None:

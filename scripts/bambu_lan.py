@@ -113,12 +113,19 @@ def load_config(
             raise BambuError(f"Config file not found: {candidate_cfg}")
         raw = json.loads(candidate_cfg.read_text(encoding="utf-8"))
         if isinstance(raw.get("printers"), dict):
+            printers_map = raw["printers"]
             key = printer_name or raw.get("default")
-            if not key or key not in raw["printers"]:
-                avail = sorted(raw["printers"].keys())
+            resolved_key = key if key in printers_map else None
+            if resolved_key is None and isinstance(key, str):
+                lower_key = key.lower()
+                matches = [k for k in printers_map if k.lower() == lower_key]
+                if len(matches) == 1:
+                    resolved_key = matches[0]
+            if not resolved_key:
+                avail = sorted(printers_map.keys())
                 raise BambuError(f"Printer {key!r} not found in {candidate_cfg}. Available: {avail}")
-            entry = dict(raw["printers"][key])
-            chosen_name = key
+            entry = dict(printers_map[resolved_key])
+            chosen_name = resolved_key
         elif isinstance(raw, dict):
             entry = dict(raw)
         else:
